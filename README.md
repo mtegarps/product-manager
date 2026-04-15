@@ -43,7 +43,7 @@ Services will be available at:
 Default admin credentials (Filament):
 ```
 Email: admin@admin.com
-Password: password
+Password: Admin1234
 ```
 > Create the admin user with: `docker compose exec admin-panel php artisan make:filament-user`
 
