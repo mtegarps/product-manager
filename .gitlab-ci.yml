@@ -1,0 +1,190 @@
+stages:
+  - lint
+  - test
+  - build
+  - deploy
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  REGISTRY: registry.gitlab.com/$CI_PROJECT_PATH
+
+# ─── LINT ────────────────────────────────────────────────────────────────────
+
+lint:backend:
+  stage: lint
+  image: node:20-alpine
+  cache:
+    key: backend-$CI_COMMIT_REF_SLUG
+    paths: [backend-api/node_modules/]
+  script:
+    - cd backend-api
+    - npm ci
+    - npm run lint
+
+lint:frontend:
+  stage: lint
+  image: node:20-alpine
+  cache:
+    key: frontend-$CI_COMMIT_REF_SLUG
+    paths: [frontend/node_modules/]
+  script:
+    - cd frontend
+    - npm ci
+    - npm run lint
+
+lint:admin:
+  stage: lint
+  image: php:8.2-cli
+  before_script:
+    - curl -sS https://getcomposer.org/installer | php
+    - mv composer.phar /usr/local/bin/composer
+  script:
+    - cd admin-panel
+    - composer install --no-progress --quiet
+    - ./vendor/bin/pint --test
+
+# ─── TEST ─────────────────────────────────────────────────────────────────────
+
+test:backend:
+  stage: test
+  image: node:20-alpine
+  services:
+    - postgres:16-alpine
+  variables:
+    POSTGRES_DB: products_test
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: postgres
+    DB_HOST: postgres
+    DB_PORT: "5432"
+    DB_USER: postgres
+    DB_PASSWORD: postgres
+    DB_NAME: products_test
+    NODE_ENV: test
+  cache:
+    key: backend-$CI_COMMIT_REF_SLUG
+    paths: [backend-api/node_modules/]
+  script:
+    - cd backend-api
+    - npm ci
+    - npm run test:cov
+  coverage: '/Lines\s*:\s*(\d+\.?\d*)%/'
+  artifacts:
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: backend-api/coverage/cobertura-coverage.xml
+
+test:admin:
+  stage: test
+  image: php:8.2-cli
+  services:
+    - postgres:16-alpine
+  variables:
+    POSTGRES_DB: products_test
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: postgres
+    DB_CONNECTION: pgsql
+    DB_HOST: postgres
+    DB_PORT: "5432"
+    DB_DATABASE: products_test
+    DB_USERNAME: postgres
+    DB_PASSWORD: postgres
+    APP_KEY: base64:testkey==
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq libpq-dev
+    - docker-php-ext-install pdo pdo_pgsql
+    - curl -sS https://getcomposer.org/installer | php
+    - mv composer.phar /usr/local/bin/composer
+  script:
+    - cd admin-panel
+    - composer install --no-progress --quiet
+    - php artisan migrate --force
+    - php artisan test
+
+# ─── BUILD ────────────────────────────────────────────────────────────────────
+
+.docker_build: &docker_build
+  stage: build
+  image: docker:24
+  services:
+    - docker:24-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+
+build:backend:
+  <<: *docker_build
+  script:
+    - docker build -t $REGISTRY/backend-api:$CI_COMMIT_SHORT_SHA ./backend-api
+    - docker tag $REGISTRY/backend-api:$CI_COMMIT_SHORT_SHA $REGISTRY/backend-api:latest
+    - docker push $REGISTRY/backend-api:$CI_COMMIT_SHORT_SHA
+    - docker push $REGISTRY/backend-api:latest
+  only: [main, develop]
+
+build:frontend:
+  <<: *docker_build
+  script:
+    - docker build -t $REGISTRY/frontend:$CI_COMMIT_SHORT_SHA ./frontend
+    - docker tag $REGISTRY/frontend:$CI_COMMIT_SHORT_SHA $REGISTRY/frontend:latest
+    - docker push $REGISTRY/frontend:$CI_COMMIT_SHORT_SHA
+    - docker push $REGISTRY/frontend:latest
+  only: [main, develop]
+
+build:admin:
+  <<: *docker_build
+  script:
+    - docker build -t $REGISTRY/admin-panel:$CI_COMMIT_SHORT_SHA ./admin-panel
+    - docker tag $REGISTRY/admin-panel:$CI_COMMIT_SHORT_SHA $REGISTRY/admin-panel:latest
+    - docker push $REGISTRY/admin-panel:$CI_COMMIT_SHORT_SHA
+    - docker push $REGISTRY/admin-panel:latest
+  only: [main, develop]
+
+# ─── DEPLOY ───────────────────────────────────────────────────────────────────
+# Requires CI/CD variables: DO_SSH_KEY, DO_HOST_STAGING, DO_HOST_PROD
+
+.deploy_template: &deploy_template
+  stage: deploy
+  image: alpine:3.19
+  before_script:
+    - apk add --no-cache openssh-client
+    - eval $(ssh-agent -s)
+    - echo "$DO_SSH_KEY" | tr -d '\r' | ssh-add -
+    - mkdir -p ~/.ssh && chmod 700 ~/.ssh
+    - ssh-keyscan -H $DEPLOY_HOST >> ~/.ssh/known_hosts
+
+deploy:staging:
+  <<: *deploy_template
+  variables:
+    DEPLOY_HOST: $DO_HOST_STAGING
+  script:
+    - |
+      ssh deploy@$DEPLOY_HOST "
+        cd /opt/product-manager &&
+        docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY &&
+        docker compose pull &&
+        docker compose up -d --remove-orphans &&
+        docker image prune -f
+      "
+  environment:
+    name: staging
+    url: https://staging.yourdomain.com
+  only: [develop]
+
+deploy:production:
+  <<: *deploy_template
+  variables:
+    DEPLOY_HOST: $DO_HOST_PROD
+  script:
+    - |
+      ssh deploy@$DEPLOY_HOST "
+        cd /opt/product-manager &&
+        docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY &&
+        docker compose pull &&
+        docker compose up -d --remove-orphans &&
+        docker image prune -f
+      "
+  environment:
+    name: production
+    url: https://yourdomain.com
+  when: manual
+  only: [main]
